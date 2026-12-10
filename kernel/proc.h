@@ -76,7 +76,7 @@ struct trapframe {
   /* 280 */ uint64 t6;
 };
 
-enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE };
+#include "pinfo.h"
 
 // Per-process state
 struct proc {
@@ -89,16 +89,28 @@ struct proc {
   int xstate;           // Exit status to be returned to parent's wait
   int pid;              // Process ID
 
+  int queue;
+  int wait_ticks;
+  int burst;
+  int confidence;
+#ifdef SCHED_MLFQ
+  uint queue_tick;
+  uint64 queue_order;
+  int quantum_ticks;
+#endif
+
+  // Other processes read these with p->lock held.
+  uint64 sz;
+  char name[16];
+
   // wait_lock must be held when using this:
   struct proc *parent; // Parent process
 
   // these are private to the process, so p->lock need not be held.
   uint64 kstack;               // Virtual address of kernel stack
-  uint64 sz;                   // Size of process memory (bytes)
   pagetable_t pagetable;       // User page table
   struct trapframe *trapframe; // data page for trampoline.S
   struct context context;      // swtch() here to run process
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
-  char name[16];               // Process name (debugging)
 };

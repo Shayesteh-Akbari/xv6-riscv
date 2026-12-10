@@ -79,6 +79,12 @@ void            panic(char*) __attribute__((noreturn));
 void            printkinit(void);
 
 // proc.c
+int             getprocs(uint64, int);
+int             setsjf(int, int, int);
+#ifdef SCHED_MLFQ
+void            mlfq_age(void);
+void            mlfq_tick(void);
+#endif
 int             cpuid(void);
 void            kexit(int);
 int             kfork(void);

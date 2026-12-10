@@ -26,6 +26,34 @@ extern char trampoline[]; // trampoline.S
 // must be acquired before any p->lock.
 struct spinlock wait_lock;
 
+#ifdef SCHED_MLFQ
+#define RR_QUANTUM 5
+#define AGE_TICKS 800
+
+// Serializes selection and aging across CPUs. Acquire before p->lock.
+static struct spinlock mlfq_lock;
+static int rr_next;
+static uint sjf_random = 1;
+static uint64 next_queue_order;
+
+static void
+enter_queue(struct proc *p)
+{
+  p->queue_tick = __atomic_load_n(&ticks, __ATOMIC_RELAXED);
+  p->queue_order = __atomic_fetch_add(&next_queue_order, 1, __ATOMIC_RELAXED);
+  p->wait_ticks = 0;
+  p->quantum_ticks = 0;
+}
+
+static int
+earlier(struct proc *p, uint tick, uint64 order)
+{
+  if (p->queue_tick == tick)
+    return p->queue_order < order;
+  return (int)(p->queue_tick - tick) < 0;
+}
+#endif
+
 // Allocate a page for each process's kernel stack.
 // Map it high in memory, followed by an invalid
 // guard page.
@@ -51,6 +79,9 @@ procinit(void)
 
   initlock(&pid_lock, "nextpid");
   initlock(&wait_lock, "wait_lock");
+#ifdef SCHED_MLFQ
+  initlock(&mlfq_lock, "mlfq");
+#endif
   for (p = proc; p < &proc[NPROC]; p++) {
     initlock(&p->lock, "proc");
     p->state = UNUSED;
@@ -107,7 +138,7 @@ allocpid()
 // and return with p->lock held.
 // If there are no free procs, or a memory allocation fails, return 0.
 static struct proc *
-allocproc(void)
+allocproc(int queue)
 {
   struct proc *p;
 
@@ -124,6 +155,15 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+  p->queue = queue;
+  p->wait_ticks = 0;
+  p->burst = 2;
+  p->confidence = 50;
+#ifdef SCHED_MLFQ
+  p->queue_tick = 0;
+  p->queue_order = 0;
+  p->quantum_ticks = 0;
+#endif
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -220,11 +260,14 @@ userinit(void)
 {
   struct proc *p;
 
-  p = allocproc();
+  p = allocproc(1);
   initproc = p;
 
   p->cwd = namei("/");
 
+#ifdef SCHED_MLFQ
+  enter_queue(p);
+#endif
   p->state = RUNNABLE;
 
   release(&p->lock);
@@ -249,7 +292,9 @@ growproc(int n)
   } else if (n < 0) {
     sz = uvmdealloc(p->pagetable, sz, sz + n);
   }
+  acquire(&p->lock);
   p->sz = sz;
+  release(&p->lock);
   return 0;
 }
 
@@ -262,8 +307,13 @@ kfork(void)
   struct proc *np;
   struct proc *p = myproc();
 
-  // Allocate process.
-  if ((np = allocproc()) == 0) {
+  // init starts the interactive shell in queue 1.
+  int queue = 1;
+#ifdef SCHED_MLFQ
+  if (p != initproc)
+    queue = 3;
+#endif
+  if ((np = allocproc(queue)) == 0) {
     return -1;
   }
 
@@ -298,6 +348,9 @@ kfork(void)
   release(&wait_lock);
 
   acquire(&np->lock);
+#ifdef SCHED_MLFQ
+  enter_queue(np);
+#endif
   np->state = RUNNABLE;
   release(&np->lock);
 
@@ -418,6 +471,131 @@ kwait(uint64 addr)
   }
 }
 
+#ifdef SCHED_MLFQ
+struct sjf_candidate {
+  struct proc *proc;
+  int burst;
+  int pid;
+  int confidence;
+};
+
+// LCG with full period modulo 2^32: odd increment and multiplier = 1 mod 4.
+// Use the high bits because the low bits have much shorter periods.
+static uint
+random_percent(void)
+{
+  sjf_random = 1664525U * sjf_random + 1013904223U;
+  return (sjf_random >> 16) % 100;
+}
+
+// Called with mlfq_lock held. Only another scheduler could take a
+// RUNNABLE process off a queue, so a candidate stays ready until selected.
+static struct proc *
+pick_mlfq(void)
+{
+  struct sjf_candidate sjf[NPROC];
+  int count = 0;
+  struct proc *fcfs = 0;
+  uint first_tick = 0;
+  uint64 first_order = 0;
+
+  for (int i = 0; i < NPROC; i++) {
+    int index = (rr_next + i) % NPROC;
+    struct proc *p = &proc[index];
+    acquire(&p->lock);
+    if (p->state == RUNNABLE) {
+      if (p->queue == 1) {
+        rr_next = (index + 1) % NPROC;
+        release(&p->lock);
+        return p;
+      }
+      if (p->queue == 2) {
+        sjf[count++] = (struct sjf_candidate){p, p->burst, p->pid,
+                                             p->confidence};
+      } else if (fcfs == 0 || earlier(p, first_tick, first_order)) {
+        fcfs = p;
+        first_tick = p->queue_tick;
+        first_order = p->queue_order;
+      }
+    }
+    release(&p->lock);
+  }
+
+  if (count == 0)
+    return fcfs;
+
+  for (int i = 1; i < count; i++) {
+    struct sjf_candidate item = sjf[i];
+    int j = i;
+    while (j > 0 && (sjf[j - 1].burst > item.burst ||
+                     (sjf[j - 1].burst == item.burst &&
+                      sjf[j - 1].pid > item.pid))) {
+      sjf[j] = sjf[j - 1];
+      j--;
+    }
+    sjf[j] = item;
+  }
+  for (int i = 0; i < count - 1; i++)
+    if (random_percent() <= (uint)sjf[i].confidence)
+      return sjf[i].proc;
+  return sjf[count - 1].proc;
+}
+
+void
+mlfq_age(void)
+{
+  acquire(&mlfq_lock);
+  for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state == RUNNABLE) {
+      p->wait_ticks++;
+      if (p->queue > 1 && p->wait_ticks >= AGE_TICKS) {
+        p->queue--;
+        enter_queue(p);
+      }
+    }
+    release(&p->lock);
+  }
+  release(&mlfq_lock);
+}
+
+// Called once per timer interrupt on the CPU running this process.
+void
+mlfq_tick(void)
+{
+  struct proc *p = myproc();
+  if (p == 0)
+    return;
+
+  acquire(&p->lock);
+  if (p->queue == 2 ||
+      (p->queue == 1 && ++p->quantum_ticks >= RR_QUANTUM)) {
+    p->state = RUNNABLE;
+    sched();
+  }
+  release(&p->lock);
+}
+#endif
+
+int
+setsjf(int pid, int burst, int confidence)
+{
+  if (pid <= 0 || burst <= 0 || confidence < 0 || confidence > 100)
+    return -1;
+
+  for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->pid == pid && p->state != UNUSED && p->state != ZOMBIE) {
+      p->burst = burst;
+      p->confidence = confidence;
+      release(&p->lock);
+      return 0;
+    }
+    release(&p->lock);
+  }
+  return -1;
+}
+
 // Per-CPU process scheduler.
 // Each CPU calls scheduler() after setting itself up.
 // Scheduler never returns.  It loops, doing:
@@ -441,6 +619,27 @@ scheduler(void)
     intr_on();
     intr_off();
 
+#ifdef SCHED_MLFQ
+    acquire(&mlfq_lock);
+    p = pick_mlfq();
+    if (p != 0) {
+      acquire(&p->lock);
+      p->wait_ticks = 0;
+      p->quantum_ticks = 0;
+      p->state = RUNNING;
+    }
+    release(&mlfq_lock);
+
+    if (p == 0) {
+      asm volatile("wfi");
+      continue;
+    }
+    c->proc = p;
+    swtch(&c->context, &p->context);
+    mycpu()->intena = 0;
+    c->proc = 0;
+    release(&p->lock);
+#else
     int found = 0;
     for (p = proc; p < &proc[NPROC]; p++) {
       acquire(&p->lock);
@@ -466,6 +665,7 @@ scheduler(void)
       // nothing to run; stop running on this core until an interrupt.
       asm volatile("wfi");
     }
+#endif
   }
 }
 
@@ -585,8 +785,11 @@ wakeup(void *chan)
       p->chan = 0;
 
       // If this waiting process has gotten so far as to actually
-      // go to sleep, also set it back to RUNNING.
+      // go to sleep, make it runnable again.
       if (p->state == SLEEPING) {
+#ifdef SCHED_MLFQ
+        enter_queue(p);
+#endif
         p->state = RUNNABLE;
       }
     }
@@ -611,6 +814,9 @@ kkill(int pid)
       p->killed = 1;
       if (p->state == SLEEPING) {
         // Wake process from sleep().
+#ifdef SCHED_MLFQ
+        enter_queue(p);
+#endif
         p->state = RUNNABLE;
       }
       release(&p->lock);
@@ -668,6 +874,55 @@ either_copyin(void *dst, int user_src, uint64 src, uint64 len)
     memmove(dst, (char *)src, len);
     return 0;
   }
+}
+
+// Take the snapshot under the process locks, then copy it to user memory.
+int
+getprocs(uint64 addr, int max)
+{
+  struct proc *caller = myproc();
+  int count = 0;
+
+  if (max < 0)
+    return -1;
+  if (max == 0)
+    return 0;
+  if (addr == 0 || addr >= caller->sz)
+    return -1;
+
+  struct pinfo *table = (struct pinfo *)kalloc();
+  if (table == 0)
+    return -1;
+  if (max > NPROC)
+    max = NPROC;
+  _Static_assert(NPROC * sizeof(*table) <= PGSIZE, "pinfo buffer too small");
+  memset(table, 0, max * sizeof(*table));
+
+  acquire(&wait_lock);
+  for (struct proc *p = proc; p < &proc[NPROC] && count < max; p++) {
+    acquire(&p->lock);
+    if (p->state != UNUSED) {
+      struct pinfo *info = &table[count++];
+      info->pid = p->pid;
+      info->ppid = p->parent ? p->parent->pid : 0;
+      info->state = p->state;
+      info->sz = p->sz;
+      info->queue = p->queue;
+      info->wait_ticks = p->wait_ticks;
+      info->burst = p->burst;
+      info->confidence = p->confidence;
+      safestrcpy(info->name, p->name, sizeof(info->name));
+    }
+    release(&p->lock);
+  }
+  release(&wait_lock);
+
+  uint64 bytes = count * sizeof(*table);
+  if (bytes > caller->sz - addr ||
+      copyout(caller->pagetable, caller->sz, addr, (char *)table, bytes) < 0)
+    count = -1;
+  kfree((void *)table);
+  return count;
 }
 
 // Print a process listing to console.  For debugging.

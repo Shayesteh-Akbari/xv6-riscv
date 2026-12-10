@@ -82,8 +82,13 @@ usertrap(void)
     kexit(-1);
 
   // give up the CPU if this is a timer interrupt.
-  if (which_dev == 2)
+  if (which_dev == 2) {
+#ifdef SCHED_MLFQ
+    mlfq_tick();
+#else
     yield();
+#endif
+  }
 
   prepare_return();
 
@@ -154,8 +159,13 @@ kerneltrap()
   }
 
   // give up the CPU if this is a timer interrupt.
-  if (which_dev == 2 && myproc() != 0)
+  if (which_dev == 2 && myproc() != 0) {
+#ifdef SCHED_MLFQ
+    mlfq_tick();
+#else
     yield();
+#endif
+  }
 
   // the yield() may have caused some traps to occur,
   // so restore trap registers for use by kernelvec.S's sepc instruction.
@@ -168,7 +178,12 @@ clockintr()
 {
   if (cpuid() == 0) {
     acquire(&tickslock);
+#ifdef SCHED_MLFQ
+    __atomic_add_fetch(&ticks, 1, __ATOMIC_RELAXED);
+    mlfq_age();
+#else
     ticks++;
+#endif
     wakeup(&ticks);
     release(&tickslock);
   }

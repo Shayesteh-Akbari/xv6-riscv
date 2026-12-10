@@ -17,6 +17,28 @@ sys_exit(void)
 }
 
 uint64
+sys_getprocs(void)
+{
+  uint64 addr;
+  int max;
+
+  argaddr(0, &addr);
+  argint(1, &max);
+  return getprocs(addr, max);
+}
+
+uint64
+sys_setsjf(void)
+{
+  int pid, burst, confidence;
+
+  argint(0, &pid);
+  argint(1, &burst);
+  argint(2, &confidence);
+  return setsjf(pid, burst, confidence);
+}
+
+uint64
 sys_getpid(void)
 {
   return myproc()->pid;
@@ -59,7 +81,10 @@ sys_sbrk(void)
       return -1;
     if (addr + n > TRAPFRAME)
       return -1;
-    myproc()->sz += n;
+    struct proc *p = myproc();
+    acquire(&p->lock);
+    p->sz = addr + n;
+    release(&p->lock);
   }
   return addr;
 }
